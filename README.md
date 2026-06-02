@@ -14,17 +14,18 @@ This pipeline runs entirely inside GitHub. There is no web server, no worker dyn
 
 1.  [Architecture Overview](#1-architecture-overview)
 2.  [Prerequisites](#2-prerequisites)
-3.  [GitHub Secrets Setup](#3-github-secrets-setup)
-4.  [Workflow 1 - New Relic to GitHub Issue](#4-workflow-1---new-relic-to-github-issue)
-5.  [Workflow 2 - AI Fix Orchestrator](#5-workflow-2---ai-fix-orchestrator)
-6.  [Workflow 3 - Validation (Targeted Tests)](#6-workflow-3---validation-targeted-tests)
-7.  [New Relic Workflow Configuration](#7-new-relic-workflow-configuration)
-8.  [Python Scripts Reference](#8-python-scripts-reference)
-9.  [Costing Breakdown](#9-costing-breakdown)
-10. [Security Checklist](#10-security-checklist)
-11. [Failure and Retry Reference](#11-failure-and-retry-reference)
-12. [Known Gotchas](#12-known-gotchas)
-13. [Testing End-to-End](#13-testing-end-to-end)
+3.  [Adding Pixie to a Rails Project](#3-adding-pixie-to-a-rails-project)
+4.  [GitHub Secrets Setup](#4-github-secrets-setup)
+5.  [Workflow 1 - New Relic to GitHub Issue](#5-workflow-1---new-relic-to-github-issue)
+6.  [Workflow 2 - AI Fix Orchestrator](#6-workflow-2---ai-fix-orchestrator)
+7.  [Workflow 3 - Validation (Targeted Tests)](#7-workflow-3---validation-targeted-tests)
+8.  [New Relic Workflow Configuration](#8-new-relic-workflow-configuration)
+9.  [Python Scripts Reference](#9-python-scripts-reference)
+10. [Costing Breakdown](#10-costing-breakdown)
+11. [Security Checklist](#11-security-checklist)
+12. [Failure and Retry Reference](#12-failure-and-retry-reference)
+13. [Known Gotchas](#13-known-gotchas)
+14. [Testing End-to-End](#14-testing-end-to-end)
 
 ---
 
@@ -81,7 +82,61 @@ Nothing to install. Nothing to configure beyond secrets.
 
 ---
 
-## 3. GitHub Secrets Setup
+## 3. Adding Pixie to a Rails Project
+
+Adding Pixie to an existing Rails app takes a few minutes. No gems, no initializers, no database migrations.
+
+### Step 1: Copy the files
+
+Copy the entire `.github/` directory from this repo into your Rails app root:
+
+- `.github/workflows/new-relic-to-issue.yml`
+- `.github/workflows/ai-fix-orchestrator.yml`
+- `.github/workflows/ai-fix-validation.yml`
+- `.github/scripts/dedupe_check.py`
+- `.github/scripts/relevant_file_collector.py`
+- `.github/scripts/ai_client.py`
+- `.github/scripts/cost_guard.py`
+
+### Step 2: Match the Ruby version
+
+In `ai-fix-validation.yml`, update the `ruby-version` to match your Rails app's Ruby version (e.g., 3.3.6, 3.4.7). The `bundler-cache: true` setting restores your gems automatically.
+
+### Step 3: Configure the test database
+
+Workflow 3 spins up a Postgres service container. Ensure your `config/database.yml` has a `test` section that reads `DATABASE_URL` environment variable. The workflow sets:
+
+```
+RAILS_ENV=test
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/picq_test
+```
+
+If your app uses MySQL, replace the `services.postgres` block with a MySQL service container and adjust `DATABASE_URL` accordingly.
+
+### Step 4: Verify file collector assumptions
+
+The `relevant_file_collector.py` script relies on Rails conventions:
+
+- Stack traces reference paths like `app/controllers/orders_controller.rb:55`
+- Spec files mirror app files under `spec/` (e.g., `spec/controllers/orders_controller_spec.rb`)
+- Factories live in `spec/factories/`
+- Shared examples in `spec/support/`
+
+These assumptions match standard Rails practices. No changes needed unless your project deviates.
+
+### Step 5: Whitelist additional paths
+
+Workflow 2 enforces a diff path whitelist: `app/`, `spec/`, `lib/`, `config/routes.rb`. If your Rails app keeps code in other directories (e.g., `app/policies/`, `lib/services/` — these are already covered by `app/` and `lib/`), the defaults should work.
+
+If you use `engines/` or `packages/`, add them to the `grep -vE` pattern in the Apply patch step.
+
+### Step 6: Add tests for the AI to validate against
+
+The pipeline works best when your specs cover the code the AI might touch. If a changed file has no corresponding spec, Workflow 3 skips testing for that file. Ensure critical models, controllers, and services have spec coverage.
+
+---
+
+## 4. GitHub Secrets Setup
 
 ### Secrets
 
@@ -119,7 +174,7 @@ Warning: This PAT acts as you. If the pipeline creates a bad PR, it shows up as 
 
 ---
 
-## 4. Workflow 1 — New Relic to GitHub Issue
+## 5. Workflow 1 — New Relic to GitHub Issue
 
 File: .github/workflows/new-relic-to-issue.yml
 
@@ -141,7 +196,7 @@ The workflow runs on ubuntu-latest with a 5-minute timeout. It checks out the re
 
 ---
 
-## 5. Workflow 2 — AI Fix Orchestrator
+## 6. Workflow 2 — AI Fix Orchestrator
 
 File: .github/workflows/ai-fix-orchestrator.yml
 
@@ -175,7 +230,7 @@ Path validation stays in bash because it is a short regex check and avoids spinn
 
 ---
 
-## 6. Workflow 3 — Validation (Targeted Tests)
+## 7. Workflow 3 — Validation (Targeted Tests)
 
 File: .github/workflows/ai-fix-validation.yml
 
@@ -199,11 +254,11 @@ If tests fail, the workflow comments on the PR with a failure notice.
 
 ---
 
-## 7. New Relic Workflow Configuration
+## 8. New Relic Workflow Configuration
 
 New Relic cannot natively POST in the shape that GitHub's repository_dispatch API requires. You must configure a custom webhook destination.
 
-### 7.1 Create the Webhook Destination
+### 8.1 Create the Webhook Destination
 
 In New Relic, navigate to Alerts and AI, then Destinations, then Add destination, and choose Webhook.
 
@@ -211,11 +266,11 @@ Set the name to GitHub AI Fix Dispatch and the Base URL to https://api.github.co
 
 Add custom headers: Authorization with value Bearer followed by your AIFIX_PAT, Accept with value application/vnd.github+json, and X-GitHub-Api-Version with value 2022-11-28.
 
-### 7.2 Custom Payload Template
+### 8.2 Custom Payload Template
 
 In the destination's Custom payload field, provide a JSON object with event_type set to new_relic_alert and a client_payload object containing issueId, issueTitle, issueDescription, priority, state, deepLinkUrl, and errorClass mapped from New Relic template variables.
 
-### 7.3 Create the Workflow
+### 8.3 Create the Workflow
 
 In New Relic, navigate to Alerts and AI, then Workflows, then Add a Workflow.
 
@@ -223,35 +278,35 @@ Name it AI Auto Fix Trigger. Use an Advanced NRQL filter to match policies where
 
 Select the webhook destination you just created. Send a test notification to verify it returns 200 OK.
 
-### 7.4 Test Locally Without New Relic
+### 8.4 Test Locally Without New Relic
 
 You can manually trigger the dispatch using curl. Send a POST request to the GitHub dispatches API endpoint with the proper headers and a JSON body containing event_type new_relic_alert and a client_payload with test values. The expected result is that Workflow 1 runs and creates a GitHub issue with the ai-fix label.
 
 ---
 
-## 8. Python Scripts Reference
+## 9. Python Scripts Reference
 
 All scripts live in .github/scripts/. They use only Python 3 stdlib with no pip install needed.
 
-### 8.1 dedupe_check.py
+### 9.1 dedupe_check.py
 
 This script checks if a New Relic alert has already produced a GitHub issue. It reads the NR_ISSUE_ID, REPO, and GH_TOKEN environment variables. It uses the gh CLI to search GitHub issues for the given issue ID in issue titles and bodies. If a matching issue exists, it writes is_duplicate=true to GITHUB_OUTPUT. If the GitHub search API fails, it fails open (treats as not duplicate) so the alert is processed.
 
-### 8.2 relevant_file_collector.py
+### 9.2 relevant_file_collector.py
 
 This script parses the GitHub issue title and body to collect relevant source and spec files. It extracts file paths from stack traces in the issue text using regex patterns for app Ruby files. It also extracts class names and maps them to likely file paths (models, controllers, services, jobs). It collects mirror spec files for each source file, request specs for controllers, and factories for models. It also checks spec/support for shared examples that match keywords in the issue body. Outputs files_json (JSON array of path and content objects) and spec_paths (newline-separated spec paths).
 
-### 8.3 ai_client.py
+### 9.3 ai_client.py
 
 This script calls Claude or DeepSeek to generate a unified diff fixing the issue. It reads AI_PROVIDER to determine which API to call. It builds a prompt with the issue details and relevant file contents. The system prompt instructs the AI to produce only a unified diff in standard format, fix the root cause, add or update RSpec tests, and keep the diff minimal. It handles HTTP errors and logs token usage for cost tracking. The diff output is written to GITHUB_OUTPUT using a delimiter to handle newlines and special characters.
 
-### 8.4 cost_guard.py
+### 9.4 cost_guard.py
 
 This optional script provides best-effort cost tracking. It reads daily spending from a costs.json file stored on a private branch (ai-fix-metadata) in the repository. If the daily spent amount meets or exceeds the AI_DAILY_BUDGET_USD limit, the script exits non-zero to fail the workflow step. This is intentionally best-effort because concurrent runs may race. For strict budgets, this is advisory, not authoritative.
 
 ---
 
-## 9. Costing Breakdown
+## 10. Costing Breakdown
 
 ### GitHub Actions Pricing (as of 2026)
 
@@ -279,7 +334,7 @@ GitHub's Free plan includes 2,000 minutes per month (enough for about 1,200 issu
 
 ---
 
-## 10. Security Checklist
+## 11. Security Checklist
 
 The following security measures are in place:
 
@@ -303,7 +358,7 @@ Manual tasks you must handle:
 
 ---
 
-## 11. Failure and Retry Reference
+## 12. Failure and Retry Reference
 
 The pipeline handles failures at each stage gracefully:
 
@@ -333,7 +388,7 @@ Workflow 3 concurrency cancellation: A newer push supersedes the previous run no
 
 ---
 
-## 12. Known Gotchas
+## 13. Known Gotchas
 
 ### The GITHUB_TOKEN Cannot Trigger Other Workflows
 
@@ -361,7 +416,7 @@ GitHub periodically updates ubuntu-latest (currently 24.04, moving to 26.04). Pi
 
 ---
 
-## 13. Testing End-to-End
+## 14. Testing End-to-End
 
 ### Dry Run: Trigger Workflow 1 Manually
 
