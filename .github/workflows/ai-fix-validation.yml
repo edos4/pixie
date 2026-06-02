@@ -1,0 +1,142 @@
+# Workflow 3: AI Fix Validation
+#
+# Triggered when a pull request with the ai-fix label is opened or updated.
+# Runs only the RSpec tests related to the changed files.
+#
+# Env secrets: none (uses default GITHUB_TOKEN)
+# Env variables: none
+#
+# Flow: PR opened/synchronized -> determine changed specs -> run targeted RSpec
+#     -> report green/red check on PR
+
+name: AI Fix Validation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ai-fix-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    if: contains(github.event.pull_request.labels.*.name, 'ai-fix')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: picq_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      RAILS_ENV: test
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/picq_test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4.7"
+          bundler-cache: true
+
+      - name: Prepare config files
+        run: |
+          for example in config/*.example.yml; do
+            target="${example%.example.yml}.yml"
+            [ -f "$target" ] || cp "$example" "$target"
+          done
+          for example in config/*/*.example.yml config/*/*/*.example.yml; do
+            [ -f "$example" ] || continue
+            target="${example%.example.yml}.yml"
+            [ -f "$target" ] || cp "$example" "$target"
+          done
+          [ -f config/database.docker.yml ] && cp config/database.docker.yml config/database.yml || true
+          [ -f config/redis.docker.yml ]    && cp config/redis.docker.yml    config/redis.yml    || true
+
+      - name: Wait for Postgres
+        run: |
+          for i in {1..30}; do
+            pg_isready -h localhost -p 5432 -U postgres && exit 0
+            sleep 1
+          done
+          exit 1
+
+      - name: Setup database
+        run: |
+          bundle exec rails db:create
+          bundle exec rails db:schema:load
+
+      - name: Determine specs to run
+        id: specs
+        run: |
+          CHANGED=$(git diff --name-only origin/main...HEAD | \
+                    grep -E '^(app|spec|lib)/.*\.rb$' || true)
+
+          [ -z "$CHANGED" ] && {
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          SPECS=$(echo "$CHANGED" | \
+                  sed 's|^app/\(.*\)\.rb$|spec/\1_spec.rb|' | \
+                  sort -u)
+
+          DIRECT=$(echo "$CHANGED" | grep -E '^spec/.*_spec\.rb$' || true)
+
+          ALL=$(echo -e "${SPECS}\n${DIRECT}" | sort -u | \
+                while IFS= read -r f; do
+                  [ -n "$f" ] && [ -f "$f" ] && echo "$f"
+                done)
+
+          if [ -z "$ALL" ]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "spec_files<<EOF"
+              echo "$ALL"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run targeted RSpec
+        if: steps.specs.outputs.should_run == 'true'
+        run: |
+          echo "${{ steps.specs.outputs.spec_files }}" | \
+            xargs bundle exec rspec \
+              --format progress \
+              --format RspecJunitFormatter \
+              --out test-results/rspec_ai.xml
+
+      - name: Upload test results
+        if: always() && steps.specs.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rspec-results
+          path: test-results/
+
+      - name: Comment on PR if tests fail
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+              body: '⚠️ **AI Fix Validation Failed**\n\nThe automated test suite detected failures. A human must review before merging.'
+            })

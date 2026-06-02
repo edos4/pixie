@@ -1,0 +1,93 @@
+# Workflow 1: New Relic to GitHub Issue
+#
+# Triggered by a repository_dispatch event from New Relic when an alert fires.
+# Runs deduplication check, then creates a GitHub issue with the ai-fix label.
+# The ai-fix label triggers Workflow 2 (AI Fix Orchestrator).
+#
+# Env secrets required: AIFIX_PAT (PAT with repo scope)
+#
+# Flow: New Relic alert -> dedupe_check.py -> gh issue create -> label ai-fix
+
+name: New Relic → GitHub Issue
+
+on:
+  repository_dispatch:
+    types: [new_relic_alert]
+
+concurrency:
+  group: nr-dedupe-${{ github.event.client_payload.issueId }}
+  cancel-in-progress: false
+
+jobs:
+  create-issue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check for duplicate
+        id: dedupe
+        env:
+          GH_TOKEN: ${{ secrets.AIFIX_PAT }}
+          NR_ISSUE_ID: ${{ github.event.client_payload.issueId }}
+          REPO: ${{ github.repository }}
+        run: python .github/scripts/dedupe_check.py
+
+      - name: Skip if duplicate
+        if: steps.dedupe.outputs.is_duplicate == 'true'
+        run: |
+          echo "::notice::Duplicate New Relic alert ${{ github.event.client_payload.issueId }} — skipping"
+          exit 0
+
+      - name: Create GitHub Issue
+        if: steps.dedupe.outputs.is_duplicate == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.AIFIX_PAT }}
+          NR_ISSUE_ID: ${{ github.event.client_payload.issueId }}
+          NR_TITLE: ${{ github.event.client_payload.issueTitle }}
+          NR_DESCRIPTION: ${{ github.event.client_payload.issueDescription }}
+          NR_PRIORITY: ${{ github.event.client_payload.priority }}
+          NR_DEEP_LINK: ${{ github.event.client_payload.deepLinkUrl }}
+          NR_ERROR_CLASS: ${{ github.event.client_payload.errorClass }}
+          NR_STATE: ${{ github.event.client_payload.state }}
+        run: |
+          gh label create "ai-fix" \
+            --description "AI auto-fix candidate" \
+            --color "e11d48" \
+            --force 2>/dev/null || true
+
+          BODY=$(cat <<EOF
+          ## Production Exception
+
+          **New Relic Issue ID:** \`$NR_ISSUE_ID\`
+          **Priority:** $NR_PRIORITY
+          **State:** $NR_STATE
+          **Error Class:** \`$NR_ERROR_CLASS\`
+          **New Relic Link:** $NR_DEEP_LINK
+
+          ## Description
+
+          $NR_DESCRIPTION
+
+          ---
+
+          *This issue was automatically created by the AI Auto-Fix Pipeline.*
+          *The \`ai-fix\` label triggers automated diagnosis and PR creation.*
+          EOF
+          )
+
+          TITLE="[Auto] $NR_ERROR_CLASS: $NR_TITLE"
+          TITLE="${TITLE:0:250}"
+
+          ISSUE_URL=$(gh issue create \
+            --title "$TITLE" \
+            --body "$BODY" \
+            --label "ai-fix")
+
+          echo "::notice::Created issue: $ISSUE_URL"
