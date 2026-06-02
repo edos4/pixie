@@ -1,6 +1,8 @@
-# AI Auto-Fix Pipeline: Pure GitHub Actions Architecture
+# Pixie
 
-No Rails. No Sidekiq. No Redis. No Postgres.
+<img src="logo.png" alt="Pixie" width="100" height="100" align="left" />
+
+AI auto-fix pipeline for GitHub Actions. No Rails. No Sidekiq. No Redis. No Postgres.
 
 Three workflows. Four Python scripts. Zero application code in your repo.
 
