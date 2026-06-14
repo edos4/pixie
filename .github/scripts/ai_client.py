@@ -10,6 +10,8 @@ Outputs 'diff' to $GITHUB_OUTPUT — a unified diff string.
 
 Env vars:
     AI_PROVIDER        - "claude" or "deepseek"
+    AI_MODEL           - Model string to use (e.g. "claude-opus-4-6"). Falls back
+                         to a sensible default per provider if not set.
     ANTHROPIC_API_KEY  - API key for Anthropic (if provider is claude)
     DEEPSEEK_API_KEY   - API key for DeepSeek (if provider is deepseek)
     ISSUE_NUMBER       - GitHub issue number
@@ -21,6 +23,7 @@ Env vars:
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -36,6 +39,9 @@ Rules:
 - Keep the diff as small as possible
 - Diff against branch: main
 """
+
+DEFAULT_CLAUDE_MODEL = "claude-opus-4-6"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-coder"
 
 
 def build_user_prompt(issue_number: str, title: str, body: str, files: list) -> str:
@@ -60,43 +66,67 @@ Output only the diff. Nothing else.
 """
 
 
+def call_with_retry(
+    fn: callable, retries: int = 3, backoff: int = 10
+) -> dict:
+    """Call fn(), retrying up to `retries` times on HTTP 429 with exponential backoff."""
+    for attempt in range(retries):
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < retries - 1:
+                wait = backoff * (attempt + 1)
+                print(
+                    f"::warning::Rate limited (429). Retrying in {wait}s "
+                    f"(attempt {attempt + 1}/{retries})",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+            else:
+                raise
+
+
 def call_claude(user_prompt: str) -> dict:
     api_key = os.environ["ANTHROPIC_API_KEY"]
+    model = os.environ.get("AI_MODEL", DEFAULT_CLAUDE_MODEL)
     payload = json.dumps(
         {
-            "model": "claude-opus-4-20250514",
+            "model": model,
             "max_tokens": 4096,
             "system": SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": user_prompt}],
         }
     ).encode()
 
-    req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=payload,
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read())
+    def _call() -> dict:
+        req = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=payload,
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read())
+        content = data["content"][0]["text"]
+        return {
+            "diff": content,
+            "model": data["model"],
+            "prompt_tokens": data["usage"]["input_tokens"],
+            "completion_tokens": data["usage"]["output_tokens"],
+        }
 
-    content = data["content"][0]["text"]
-    return {
-        "diff": content,
-        "model": data["model"],
-        "prompt_tokens": data["usage"]["input_tokens"],
-        "completion_tokens": data["usage"]["output_tokens"],
-    }
+    return call_with_retry(_call)
 
 
 def call_deepseek(user_prompt: str) -> dict:
     api_key = os.environ["DEEPSEEK_API_KEY"]
+    model = os.environ.get("AI_MODEL", DEFAULT_DEEPSEEK_MODEL)
     payload = json.dumps(
         {
-            "model": "deepseek-coder",
+            "model": model,
             "max_tokens": 4096,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -105,24 +135,26 @@ def call_deepseek(user_prompt: str) -> dict:
         }
     ).encode()
 
-    req = urllib.request.Request(
-        "https://api.deepseek.com/v1/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "content-type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read())
+    def _call() -> dict:
+        req = urllib.request.Request(
+            "https://api.deepseek.com/v1/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "content-type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read())
+        content = data["choices"][0]["message"]["content"]
+        return {
+            "diff": content,
+            "model": data["model"],
+            "prompt_tokens": data["usage"]["prompt_tokens"],
+            "completion_tokens": data["usage"]["completion_tokens"],
+        }
 
-    content = data["choices"][0]["message"]["content"]
-    return {
-        "diff": content,
-        "model": data["model"],
-        "prompt_tokens": data["usage"]["prompt_tokens"],
-        "completion_tokens": data["usage"]["completion_tokens"],
-    }
+    return call_with_retry(_call)
 
 
 def main():

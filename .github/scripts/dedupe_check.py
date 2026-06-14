@@ -14,9 +14,7 @@ Env vars:
     GH_TOKEN     - PAT with repo scope for GitHub API access
 """
 
-import json
 import os
-import re
 import subprocess
 import sys
 import urllib.parse
@@ -42,7 +40,10 @@ def main():
     )
 
     if result.returncode != 0:
-        print(f"::error::GitHub search failed: {result.stderr}")
+        print(
+            f"::warning::GitHub search failed: {result.stderr}. Treating as non-duplicate.",
+            file=sys.stderr,
+        )
         count = 0
     else:
         try:

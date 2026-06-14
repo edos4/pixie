@@ -2,14 +2,14 @@
 #
 # Triggered when the ai-fix label is added to a GitHub issue.
 # Collects relevant source files, calls Claude/DeepSeek to generate a fix,
-# applies the patch, pushes a branch, and creates a PR.
+# applies the patch, pushes a branch, and creates a draft PR.
 #
 # Env secrets required: AIFIX_PAT, ANTHROPIC_API_KEY (or DEEPSEEK_API_KEY)
-# Env variables: AI_PROVIDER, AI_DAILY_BUDGET_USD, AI_MONTHLY_BUDGET_USD,
+# Env variables: AI_PROVIDER, AI_MODEL, AI_DAILY_BUDGET_USD, AI_MONTHLY_BUDGET_USD,
 #                AI_FIX_BOT_EMAIL, AI_FIX_BOT_NAME
 #
 # Flow: issue labeled ai-fix -> cost_guard.py -> relevant_file_collector.py
-#     -> ai_client.py -> git apply -> push branch -> gh pr create
+#     -> ai_client.py -> git apply -> push branch -> gh pr create (draft)
 
 name: AI Fix Orchestrator
 
@@ -46,6 +46,7 @@ jobs:
       - name: Budget guard (optional)
         env:
           AI_DAILY_BUDGET_USD: ${{ vars.AI_DAILY_BUDGET_USD }}
+          AI_MONTHLY_BUDGET_USD: ${{ vars.AI_MONTHLY_BUDGET_USD }}
           AIFIX_PAT: ${{ secrets.AIFIX_PAT }}
           REPO: ${{ github.repository }}
         run: python .github/scripts/cost_guard.py
@@ -61,6 +62,7 @@ jobs:
         id: ai
         env:
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -73,9 +75,11 @@ jobs:
         env:
           DIFF: ${{ steps.ai.outputs.diff }}
         run: |
-          CLEAN_DIFF=$(echo "$DIFF" | sed -E '1s/^```(diff)?\s*$//; $s/^```\s*$//')
+          # Write the diff safely without shell expansion issues from echo
+          printf '%s\n' "$DIFF" > fix.patch
 
-          echo "$CLEAN_DIFF" > fix.patch
+          # Strip any markdown fences the model may have wrapped the diff in
+          sed -i -E '1s/^```(diff)?\s*$//; $s/^```\s*$//' fix.patch
 
           UNSAFE=$(grep -E '^\+\+\+ b/' fix.patch | \
                    sed -E 's|^\+\+\+ b/||' | \
@@ -96,7 +100,9 @@ jobs:
         env:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
-          BRANCH_NAME="ai-fix/issue-${ISSUE_NUMBER}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          # Use openssl for a portable random suffix (od availability varies by runner image)
+          SUFFIX=$(openssl rand -hex 4)
+          BRANCH_NAME="ai-fix/issue-${ISSUE_NUMBER}-${SUFFIX}"
           git checkout -b "$BRANCH_NAME"
           git add -A
           git commit -m "AI fix for GitHub Issue #${ISSUE_NUMBER}"
@@ -143,11 +149,13 @@ jobs:
 
           PR_TITLE="[AI Fix] ${ISSUE_TITLE:0:200}"
 
+          # Created as a draft so a human must explicitly mark it ready to merge
           PR_URL=$(gh pr create \
             --title "$PR_TITLE" \
             --body "$BODY" \
             --base main \
             --head "$BRANCH_NAME" \
-            --label "ai-fix")
+            --label "ai-fix" \
+            --draft)
 
-          echo "::notice::Created PR: $PR_URL"
+          echo "::notice::Created draft PR: $PR_URL"

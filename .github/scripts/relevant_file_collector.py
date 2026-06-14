@@ -66,6 +66,15 @@ def file_exists(path: str) -> bool:
     return (REPO_ROOT / path).is_file()
 
 
+def to_snake(name: str) -> str:
+    """Convert CamelCase to snake_case, handling consecutive capitals correctly.
+
+    e.g. HTMLParser -> html_parser, OrdersController -> orders_controller
+    """
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z\d])([A-Z])", r"\1_\2", s).lower()
+
+
 def paths_from_stacktrace(title: str, body: str) -> list[str]:
     text = f"{title}\n{body}"
     matches = re.findall(r"(app/[^\s:]+\.rb)", text)
@@ -93,13 +102,27 @@ def paths_from_keywords(body: str) -> list[str]:
     )
     paths = []
     for klass in set(class_names):
-        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", klass).lower()
-        for template in [
-            f"app/models/{snake}.rb",
-            f"app/controllers/{snake}_controller.rb",
-            f"app/services/{snake}.rb",
-            f"app/jobs/{snake}_job.rb",
-        ]:
+        if klass.endswith("Controller"):
+            # Strip the Controller suffix before deriving model/service paths
+            base = to_snake(klass[: -len("Controller")])
+            candidates = [
+                f"app/controllers/{base}_controller.rb",
+                f"app/models/{base}.rb",
+            ]
+            # Also glob the matching services subdirectory for parity with stacktrace path
+            service_dir = f"app/services/{base}"
+            for f in REPO_ROOT.glob(f"{service_dir}/*.rb"):
+                rel = str(f.relative_to(REPO_ROOT))
+                candidates.append(rel)
+        else:
+            snake = to_snake(klass)
+            candidates = [
+                f"app/models/{snake}.rb",
+                f"app/services/{snake}.rb",
+                f"app/jobs/{snake}_job.rb",
+                f"app/mailers/{snake}_mailer.rb",
+            ]
+        for template in candidates:
             if file_exists(template):
                 paths.append(template)
     return paths
